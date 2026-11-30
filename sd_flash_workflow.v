@@ -14,7 +14,7 @@ module sd_flash_workflow (
     input  wire save_ok,
     output reg scan_start = 1'b0,
     output reg save_start = 1'b0,
-    output reg program_start = 1'b0,
+    output reg copy_start = 1'b0,
     output reg backup_start = 1'b0,
     output reg program_display = 1'b0,
     output reg backup_display = 1'b0,
@@ -33,7 +33,7 @@ module sd_flash_workflow (
 
     assign power_reset = !reset_count[7];
     // SW0 tambem reinicializa o cartao para permitir uma nova leitura apos falha.
-    assign sd_reader_reset = power_reset | !sd_activated | scan_start;
+    assign sd_reader_reset = power_reset | !sd_activated | scan_start | copy_start;
 
     always @(posedge CLOCK_50) begin
         if (power_reset)
@@ -48,7 +48,7 @@ module sd_flash_workflow (
     // Uma operacao por vez. Cada pedido e um pulso na subida da chave.
     always @(posedge CLOCK_50) begin
         scan_start <= 1'b0;
-        program_start <= 1'b0;
+        copy_start <= 1'b0;
         backup_start <= 1'b0;
         save_start <= 1'b0;
         if (!power_reset) case (phase)
@@ -63,12 +63,13 @@ module sd_flash_workflow (
                     scan_start <= 1'b1;
                     phase <= SCAN_CARD;
                 end
-                3'b010: if (image_ok) begin
+                3'b010: begin
+                    sd_activated <= 1'b1;
                     backup_failed <= 1'b0;
                     backup_saved <= 1'b0;
                     backup_display <= 1'b0;
                     program_display <= 1'b1;
-                    program_start <= 1'b1;
+                    copy_start <= 1'b1;
                     phase <= PROGRAM_FLASH;
                 end
                 3'b100: if (image_missing) begin
@@ -87,7 +88,7 @@ module sd_flash_workflow (
                 scan_failed <= loader_failed;
                 phase <= IDLE;
             end
-            PROGRAM_FLASH: if (!program_start && !flash_busy)
+            PROGRAM_FLASH: if (!copy_start && !loader_busy && !flash_busy)
                 phase <= IDLE;
             READ_FLASH: if (!backup_start && !flash_busy) begin
                 if (backup_ok) begin

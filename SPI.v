@@ -5,7 +5,7 @@ Cada HALF_PERIOD dura 25 ciclos -> 500ns -> 1MHz
 
 module SPI #(
     parameter integer HALF_PERIOD = 25,
-    parameter integer STARTUP_CYCLES = 500_000
+    parameter integer STARTUP_CYCLES = 5
 )(
     input  wire clock,
     input  wire enable,
@@ -57,14 +57,14 @@ module SPI #(
         end else begin
             case (state)
                 WAIT_START: begin   
-                    if (startup_count == STARTUP_CYCLES - 1) begin /* De 0 a 499998, a comparação é falsa */
-                        CS <= 1'b0;             // Quando o contador de inicialização atinge 500.000 ciclos, CS é definido como baixo para iniciar a transferência SPI.
+                    if (startup_count == STARTUP_CYCLES - 1) begin
+                        CS <= 1'b0;
                         transmit_shift <= transmit;
                         transfer_last_bit <= last_bit_index;
                         MOSI <= transmit[39];   // Coloca o bit mais significativo em MOSI.
                         state <= TRANSFER;      // Muda para o estado de transferência para iniciar a comunicação SPI.
                     end else begin
-                        startup_count <= startup_count + 32'd1; // Incrementa o contador de inicialização a cada ciclo de clock até atingir 500.000 ciclos.
+                        startup_count <= startup_count + 32'd1;
                     end
                 end
                 TRANSFER: begin

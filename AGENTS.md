@@ -6,8 +6,8 @@ This is a Quartus II 13.1 FPGA project targeting the Cyclone III EP3C16F484C6.
 
 - `README.md`: operating guide, board wiring, SD requirements, validation, and outstanding work.
 - `top.v`: active top-level module; connects the switches and LEDs to the SD image loader and external SPI flash controller.
-- `botao_led.v`: standalone switch-to-LED example.
-- `led_blik.v`: defines the alternative `blink_led` module, using `CLOCK_50` and a counter to drive an LED.
+- `sd_flash_workflow.v`: coordinates switch requests and sequences SD and flash operations.
+- `led_blink.v`: drives the shared error indicator blink timing.
 - `Memory_copy.qpf` and `Memory_copy.qsf`: project revision, source list, device settings, and pin assignments.
 - `output_files/`: compilation reports and programming outputs.
 - `db/` and `incremental_db/`: generated Quartus databases.
@@ -35,8 +35,8 @@ When changing the top-level module, update `TOP_LEVEL_ENTITY` and verify source 
 
 ## Testing Guidelines
 
-The repository includes RTL testbenches for the top level, SD reader, and FAT image loader. See the README for commands. No coverage threshold is configured. Add simulation testbenches named `<module>_tb.v` for behavioral changes. Check both switch states for `botao_led`; check counter rollover and LED duty cycle for `blink_led`. Record simulation results and any board checks in the change description.
+The repository includes RTL testbenches for the top level, SD reader, and FAT image loader. See the README for commands. No coverage threshold is configured. Add simulation testbenches named `<module>_tb.v` for behavioral changes. For changes to `led_blink`, check counter rollover and LED duty cycle. Record simulation results and any board checks in the change description.
 
 ## Commit & Pull Request Guidelines
 
-No Git metadata is available in this checkout, so historical commit conventions cannot be established. Use concise, imperative subjects such as `Fix LED counter rollover`. Describe the behavior changed, affected modules or pins, tool version, and build or simulation results. Link related issues when available and include waveforms when they clarify timing behavior.
+Use concise, imperative subjects such as `Fix LED counter rollover`. Describe the behavior changed, affected modules or pins, tool version, and build or simulation results. Link related issues when available and include waveforms when they clarify timing behavior.

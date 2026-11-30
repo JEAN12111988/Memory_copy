@@ -1,7 +1,8 @@
 // Define o oscilador de 50 MHz no TimeQuest usando o proprio RTL.
 (* altera_attribute = "-name SDC_STATEMENT \"create_clock -name CLOCK_50 -period 20.000 [get_ports {CLOCK_50}]\"" *)
 module top #(
-    parameter integer BLINK_HALF_CYCLES = 12_500_000
+    parameter integer BLINK_HALF_CYCLES = 12_500_000,
+    parameter [31:0] IMAGE_BYTES = 32'h01800000
 )(
     input  wire CLOCK_50,
     input  wire SW0,    // Busca IMAGE.BIN no cartao.
@@ -27,7 +28,7 @@ module top #(
 );
     wire power_reset, sd_reader_reset, wp_sync;
     wire scan_start, save_start;
-    wire program_start, backup_start;
+    wire copy_start, copy_valid, sector_ready, sector_next, backup_start;
     wire program_display, backup_display;
     wire scan_failed, backup_failed, backup_saved;
     wire blink_on;
@@ -49,14 +50,14 @@ module top #(
     assign LEDG_1 = program_display & jedec_ok;
     assign LEDG_2 = program_display & erase_ok;
     assign LEDG_3 = program_display & program_ok;
-    assign LEDG_4 = program_display & (verify_ok | (flash_failed & blink_on));
+    assign LEDG_4 = program_display & (verify_ok | ((flash_failed | loader_failed) & blink_on));
     assign LEDG_5 = backup_display & jedec_ok;
     assign LEDG_6 = backup_display & backup_ok;
     assign LEDG_7 = backup_saved | (backup_failed & blink_on);
 
     led_blink #(.BLINK_HALF_CYCLES(BLINK_HALF_CYCLES)) u_led_blink (
         .clock(CLOCK_50),
-        .enable(scan_failed | (program_display & flash_failed) | backup_failed),
+        .enable(scan_failed | (program_display & (flash_failed | loader_failed)) | backup_failed),
         .blink_on(blink_on)
     );
 
@@ -66,14 +67,15 @@ module top #(
         .loader_busy(loader_busy), .loader_failed(loader_failed), .image_ok(image_ok),
         .image_missing(image_missing), .flash_busy(flash_busy), .backup_ok(backup_ok), .save_ok(save_ok),
         .scan_start(scan_start), .save_start(save_start),
-        .program_start(program_start), .backup_start(backup_start),
+        .copy_start(copy_start), .backup_start(backup_start),
         .program_display(program_display), .backup_display(backup_display),
         .scan_failed(scan_failed), .backup_failed(backup_failed), .backup_saved(backup_saved)
     );
 
     // O flash_controller e o SPI sao instanciados para permitir a programacao da flash externa.
-    flash_controller u_flash_controller (
-        .CLOCK_50(CLOCK_50), .program_start(program_start), .backup_start(backup_start),
+    flash_controller #(.IMAGE_BYTES(IMAGE_BYTES)) u_flash_controller (
+        .CLOCK_50(CLOCK_50), .clear_program(copy_start), .program_start(copy_valid), .backup_start(backup_start),
+        .source_failed(loader_failed), .sector_ready(sector_ready), .sector_next(sector_next),
         .image_page(image_page), .done(done), .spi_receive(spi_receive),
         .read_payload(read_payload), .payload_valid(payload_valid), .payload_data(payload_data),
         .backup_valid(backup_valid), .busy(flash_busy), .spi_enable(spi_enable),
@@ -99,8 +101,10 @@ module top #(
     );
     
     // O SD_WP_N e sincronizado para evitar metastabilidade.
-    sd_image_loader u_sd_image_loader (
+    sd_image_loader #(.IMAGE_BYTES(IMAGE_BYTES)) u_sd_image_loader (
         .clock(CLOCK_50), .reset(power_reset), .scan_start(scan_start), .save_start(save_start),
+        .copy_start(copy_start), .copy_valid(copy_valid), .flash_erased(erase_ok),
+        .flash_failed(flash_failed), .sector_next(sector_next), .sector_ready(sector_ready),
         .sd_ready(sd_ready), .sd_busy(sd_busy), .sd_data(sd_data), .sd_index(sd_index),
         .sd_valid(sd_valid), .sd_done(sd_done), .sd_error(sd_error), .sd_writable(wp_sync),
         .read_start(sd_read_start), .write_start(sd_write_start), .sector(sd_sector),

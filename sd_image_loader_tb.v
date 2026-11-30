@@ -2,6 +2,10 @@
 module sd_image_loader_tb;
     parameter FAT32 = 1;
     parameter IMAGE_READ_ERROR = 0;
+    // 1: fragmentado, 2: erro inicial, 3: EOC prematuro, 4: ciclo,
+    // 5: checksum do nome, 6: tamanho, 7: erro na segunda passagem,
+    // 8: dois setores por cluster.
+    parameter COPY_TEST = 0;
     // 1: sucesso, 2: nome ja existe, 3: erro de escrita, 4: releitura divergente,
     // 5: FATs divergentes, 6: marcador no fim do setor, 7: FAT32 ativa.
     parameter BACKUP_TEST = 0;
@@ -13,6 +17,8 @@ module sd_image_loader_tb;
     localparam integer DATA = ROOT + (FAT32 ? 0 : 2);
     localparam integer FREE_CLUSTER = FAT32 ? 3 : 2;
     localparam integer FREE_SECTOR = DATA + FREE_CLUSTER - 2;
+    localparam integer COPY_FIRST = DATA + (COPY_TEST == 8 ? 2 : 1);
+    localparam integer COPY_SECOND = COPY_TEST == 8 ? COPY_FIRST + 1 : DATA + 8;
     localparam integer ENTRY_BYTES = FAT32 ? 4 : 2;
     localparam integer FIRST_SLOT = BACKUP_TEST == 6 ? 480 : 32;
     localparam [87:0] FILENAME = "IMAGE   BIN";
@@ -20,6 +26,8 @@ module sd_image_loader_tb;
     reg clock = 1'b0;
     reg reset = 1'b1;
     reg scan_start = 1'b0, save_start = 1'b0;
+    reg copy_start = 1'b0, flash_erased = 1'b0, sector_next = 1'b0;
+    wire copy_valid, sector_ready;
     reg sd_busy = 1'b0, sd_error = 1'b0;
     reg [7:0] sd_data = 8'd0;
     reg [8:0] sd_index = 9'd0, sd_write_index = 9'd0;
@@ -34,8 +42,10 @@ module sd_image_loader_tb;
     reg [7:0] written [0:511];
     integer index;
 
-    sd_image_loader dut (
+    sd_image_loader #(.IMAGE_BYTES(32'd1024)) dut (
         .clock(clock), .reset(reset), .scan_start(scan_start), .save_start(save_start),
+        .copy_start(copy_start), .flash_erased(flash_erased), .flash_failed(1'b0),
+        .sector_next(sector_next), .copy_valid(copy_valid), .sector_ready(sector_ready),
         .sd_ready(1'b1), .sd_busy(sd_busy), .sd_data(sd_data), .sd_index(sd_index),
         .sd_valid(sd_valid), .sd_done(sd_done), .sd_error(sd_error), .sd_writable(1'b1),
         .read_start(read_start), .write_start(write_start), .sector(sector),
@@ -110,18 +120,18 @@ module sd_image_loader_tb;
                 clear_sector;
                 contents[450] = 8'h0C;
                 contents[454] = VOLUME;
-                {contents[461], contents[460], contents[459], contents[458]} = 32'd70000;
+                {contents[461], contents[460], contents[459], contents[458]} = COPY_TEST == 8 ? 32'd140000 : 32'd70000;
                 contents[510] = 8'h55;
                 contents[511] = 8'hAA;
                 send_sector(32'd0);
             end
             clear_sector;
             contents[12] = 8'd2;
-            contents[13] = 8'd1;
+            contents[13] = COPY_TEST == 8 ? 8'd2 : 8'd1;
             contents[14] = FAT32 ? 8'd32 : 8'd1;
             contents[16] = 8'd2;
             if (FAT32) begin
-                {contents[35], contents[34], contents[33], contents[32]} = 32'd70000;
+                {contents[35], contents[34], contents[33], contents[32]} = COPY_TEST == 8 ? 32'd140000 : 32'd70000;
                 {contents[39], contents[38], contents[37], contents[36]} = FAT_SECTORS;
                 contents[40] = BACKUP_TEST == 7 ? 8'h81 : 8'd0;
                 contents[44] = 8'd2;
@@ -131,12 +141,143 @@ module sd_image_loader_tb;
                 end
             end else begin
                 contents[17] = 8'd32;
-                {contents[20], contents[19]} = 16'd6000;
+                {contents[20], contents[19]} = COPY_TEST == 8 ? 16'd12000 : 16'd6000;
                 contents[22] = FAT_SECTORS;
             end
             contents[510] = 8'h55;
             contents[511] = 8'hAA;
             send_sector(VOLUME);
+        end
+    endtask
+
+    task make_copy_directory;
+        integer i, slot, offset;
+        reg [7:0] checksum;
+        reg [87:0] alias_name;
+        reg [119:0] long_name;
+        begin
+            clear_sector;
+            alias_name = "BLONGN~1BIN";
+            long_name = "flashG1uImg.bin";
+            checksum = 8'd0;
+            for (i = 0; i < 11; i = i + 1) begin
+                contents[64+i] = alias_name[87-i*8 -: 8];
+                checksum = {checksum[0], checksum[7:1]} + contents[64+i];
+            end
+            for (slot = 0; slot < 2; slot = slot + 1) begin
+                contents[slot*32] = slot == 0 ? 8'h42 : 8'h01;
+                contents[slot*32+11] = 8'h0F;
+                contents[slot*32+13] = checksum ^ (COPY_TEST == 5 ? 8'h01 : 8'h00);
+                for (i = 0; i < 13; i = i + 1) begin
+                    if (i < 5)
+                        offset = slot*32 + 1 + 2*i;
+                    else if (i < 11)
+                        offset = slot*32 + 14 + 2*(i-5);
+                    else
+                        offset = slot*32 + 28 + 2*(i-11);
+                    if (slot == 1)
+                        contents[offset] = long_name[119-i*8 -: 8];
+                    else if (i < 2)
+                        contents[offset] = long_name[15-i*8 -: 8];
+                    else if (i > 2) begin
+                        contents[offset] = 8'hFF;
+                        contents[offset+1] = 8'hFF;
+                    end
+                end
+            end
+            contents[64+11] = 8'h20;
+            contents[64+26] = 8'd3;
+            contents[64+29] = COPY_TEST == 6 ? 8'd2 : 8'd4;
+        end
+    endtask
+
+    task copy_fat;
+        input [31:0] first_link;
+        input [31:0] last_link;
+        integer i;
+        begin
+            clear_sector;
+            for (i = 0; i < ENTRY_BYTES; i = i + 1) begin
+                contents[3*ENTRY_BYTES+i] = first_link[8*i +: 8];
+                contents[10*ENTRY_BYTES+i] = last_link[8*i +: 8];
+            end
+            send_sector(ACTIVE_FAT);
+        end
+    endtask
+
+    task check_copy_buffer;
+        input [7:0] mask;
+        integer i;
+        begin
+            if (!sector_ready)
+                $fatal(1, "Source sector was not offered to the flash");
+            for (i = 0; i < 512; i = i + 1) begin
+                image_addr = i[8:0];
+                @(negedge clock);
+                if (image_data !== (pattern(i[8:0]) ^ mask) || read_start)
+                    $fatal(1, "Source buffer changed before acknowledgement at byte %0d", i);
+            end
+            sector_next = 1'b1;
+            @(negedge clock);
+            sector_next = 1'b0;
+        end
+    endtask
+
+    task run_copy;
+        integer i;
+        reg [31:0] eoc;
+        begin
+            eoc = FAT32 ? 32'h0FFFFFFF : 32'hFFFF;
+            copy_start = 1'b1;
+            @(negedge clock);
+            copy_start = 1'b0;
+            boot_volume;
+            make_copy_directory;
+            send_sector(ROOT);
+            if (COPY_TEST <= 4 || COPY_TEST >= 7) begin
+                clear_sector;
+                sd_error = COPY_TEST == 2;
+                send_sector(COPY_FIRST);
+                sd_error = 1'b0;
+                if (COPY_TEST != 2) begin
+                    if (COPY_TEST != 8)
+                        copy_fat(COPY_TEST == 3 ? eoc : 32'd10, eoc);
+                    if (COPY_TEST != 3) begin
+                        send_sector(COPY_SECOND);
+                        copy_fat(COPY_TEST == 8 ? eoc : 32'd10, COPY_TEST == 4 ? 32'd3 : eoc);
+                    end
+                end
+            end
+            if (COPY_TEST != 1 && COPY_TEST < 7) begin
+                if (busy || !failed || copy_valid)
+                    $fatal(1, "Invalid image passed validation");
+            end else begin
+                if (!copy_valid || !busy || sector_ready || failed)
+                    $fatal(1, "Preflight did not validate the fragmented image");
+                repeat (4) @(negedge clock);
+                if (read_start || sector_ready)
+                    $fatal(1, "Read pass started before erase completion");
+                flash_erased = 1'b1;
+                for (i = 0; i < 512; i = i + 1)
+                    contents[i] = pattern(i[8:0]);
+                sd_error = COPY_TEST == 7;
+                send_sector(COPY_FIRST);
+                sd_error = 1'b0;
+                if (COPY_TEST == 7) begin
+                    if (busy || !failed || sector_ready)
+                        $fatal(1, "SD read error exposed a source sector");
+                end else begin
+                    check_copy_buffer(8'h00);
+                    if (COPY_TEST != 8)
+                        copy_fat(32'd10, eoc);
+                    for (i = 0; i < 512; i = i + 1)
+                        contents[i] = pattern(i[8:0]) ^ 8'hA5;
+                    send_sector(COPY_SECOND);
+                    check_copy_buffer(8'hA5);
+                    if (busy || failed)
+                        $fatal(1, "Copy source did not finish after the final ack");
+                end
+            end
         end
     endtask
 
@@ -337,6 +478,12 @@ module sd_image_loader_tb;
     initial begin
         repeat (2) @(negedge clock);
         reset = 1'b0;
+        if (COPY_TEST != 0) begin
+            @(negedge clock);
+            run_copy;
+            $display("PASS: FAT32=%0d copy=%0d", FAT32, COPY_TEST);
+            $finish;
+        end
         repeat (5) @(negedge clock);
         if (busy || read_start || image_ok)
             $fatal(1, "Scan started without a request");

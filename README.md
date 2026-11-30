@@ -1,6 +1,6 @@
 # Memory_copy na placa DE0
 
-O projeto usa a FPGA Cyclone III `EP3C16F484C6` da DE0 para copiar uma imagem de 512 bytes entre um cartão SD e uma flash SPI externa. O fluxo das três chaves está no [diagrama](docs/Project.png). SW0 busca a imagem no cartão, SW1 grava a flash e SW2 cria `IMAGE.BIN` no cartão a partir da flash quando o arquivo está ausente.
+O projeto usa a FPGA Cyclone III `EP3C16F484C6` da DE0 e uma flash SPI Winbond W25Q256FV. SW1 copia `flashG1uImg.bin` (24 MiB) do cartão para a flash. SW0 busca o arquivo de teste `IMAGE.BIN` de 512 bytes e SW2 exporta os primeiros 512 bytes da flash quando esse arquivo está ausente.
 
 **Estado em bancada.** A compilação de 29/11/2026 gerou o [`.sof` atualizado](output_files/Memory_copy.sof) para a DE0. Na última tentativa registrada, o USB-Blaster identificou a FPGA e o Programmer encerrou com o erro `209014`. A configuração JTAG e os dois fluxos com cartão e flash reais ainda precisam ser confirmados. Veja o [diagnóstico de `CONF_DONE`](#erro-209014-no-quartus-programmer).
 
@@ -9,8 +9,8 @@ O projeto usa a FPGA Cyclone III `EP3C16F484C6` da DE0 para copiar uma imagem de
 ### Cartão SD
 
 1. Use um cartão com volume FAT16 ou FAT32 e setores lógicos de 512 bytes. O leitor aceita um volume que começa no setor zero ou uma partição FAT compatível na primeira entrada da tabela MBR. Para bancada, prefira um cartão já preparado dessa forma. Faça backup antes de formatar um cartão que contenha dados.
-2. Para copiar do cartão para a flash, coloque **`IMAGE.BIN`** na **raiz** do volume com **exatamente 512 bytes**. Para copiar da flash para o cartão, use um volume gravável com um cluster livre, espaço para uma entrada na raiz e sem `IMAGE.BIN`. O carregador usa a entrada curta FAT `IMAGE   BIN`. Arquivos com outro tamanho, imagens em subpastas e volumes exFAT ou GPT ficam fora do suporte.
-3. Para o primeiro teste, use o [IMAGE.BIN do repositório](IMAGE.BIN). Ele contém duas repetições dos bytes `00` a `FF`. Esse padrão serve para conferir a transferência em bancada. O carregador atual aceita qualquer conteúdo binário de 512 bytes e usa o CRC do setor SD para verificar o transporte.
+2. Para SW1, copie `binario\flashG1uImg.bin` para a raiz do cartão com o nome original e o tamanho de 25.165.824 bytes. Para testar SW0, use `IMAGE.BIN` de 512 bytes na raiz. Para SW2, use um volume gravável com um cluster livre, espaço para uma entrada na raiz e sem `IMAGE.BIN`.
+3. Para o primeiro teste, use o [IMAGE.BIN do repositório](IMAGE.BIN). Ele contém duas repetições dos bytes `00` a `FF`. Esse padrão serve para conferir a transferência em bancada. O teste de SW0 aceita qualquer conteúdo binário de 512 bytes e usa o CRC do setor SD para verificar o transporte.
 4. Insira o cartão antes de acionar SW0. Para carregar outro arquivo ou repetir após falha, coloque SW0 em `0` e acione a chave novamente.
 
 No PowerShell, confira a cópia na unidade do cartão. Substitua `E:` pela letra correta.
@@ -47,25 +47,25 @@ Faça as ligações com a bancada desligada. Confira a orientação do J4 e mant
 | `SD_DAT3` | `W21` | `/CS` |
 | `SD_WP_N` | `W20` | Proteção contra gravação, ativa em nível baixo |
 
-O clock principal `CLOCK_50` usa o pino `G21`. O projeto consulta `SD_WP_N` antes da cópia e antes de cada gravação de setor. [Atribuições Quartus](Memory_copy.qsf) · [Manual DE0, seção 4.10](https://www.terasic.com.cn/attachment/archive/386/DE0_User_manual_v1.3.pdf)
+O clock principal `CLOCK_50` usa o pino `G21`. O fluxo de SW2 verifica `SD_WP_N` antes de ler a flash, e o carregador FAT verifica o sinal novamente antes de cada gravação de setor no cartão. [Atribuições Quartus](Memory_copy.qsf) · [Manual DE0, seção 4.10](https://www.terasic.com.cn/attachment/archive/386/DE0_User_manual_v1.3.pdf)
 
 ## Chaves e LEDs
 
 | Chave | Pino FPGA | Operação |
 |---|---|---|
 | `SW0` | `J6` | Inicializa o cartão e procura `IMAGE.BIN` na raiz. |
-| `SW1` | `H5` | Com a imagem na RAM, identifica, apaga e grava a flash e verifica os 512 bytes relidos. |
+| `SW1` | `H5` | Valida `flashG1uImg.bin` no cartão, apaga 384 blocos de 64 KiB, grava e verifica os 24 MiB. |
 | `SW2` | `H6` | Com a ausência de `IMAGE.BIN` confirmada por SW0, identifica e lê a flash, cria o arquivo no cartão e verifica o arquivo relido. |
 
-Cada chave gera um pedido na transição de `0` para `1`. Para repetir, volte a `0` e suba novamente. O circuito sincroniza as entradas, mas ainda não filtra o rebote mecânico. Pedidos durante uma operação ou subidas simultâneas no mesmo ciclo são descartados. Uma chave mantida em `1` pode gerar um pedido quando a FPGA inicializa. [Integração e chaves](top.v) · [Controlador da flash](flash_controller.v)
+Cada chave gera um pedido na transição de `0` para `1`. Para repetir, volte a `0` e suba novamente. O circuito sincroniza as entradas, mas ainda não filtra o rebote mecânico. Pedidos durante uma operação ou subidas simultâneas no mesmo ciclo são descartados. Uma chave mantida em `1` pode gerar um pedido quando a FPGA inicializa. [Controle das chaves](sd_flash_workflow.v) · [Controlador da flash](flash_controller.v)
 
 | LED na placa | Sinal RTL | Pino FPGA | Indicação |
 |---|---|---|---|
 | LEDG0 | `LEDG_0` | `J1` | Imagem de 512 bytes pronta na RAM. Pisca em caso de erro na busca de SW0. Se o volume foi lido e o arquivo está ausente, fica apagado. |
 | LEDG1 | `LEDG_1` | `J2` | JEDEC confirmado no fluxo de SW1. |
 | LEDG2 | `LEDG_2` | `J3` | Apagamento da flash confirmado pelo status. |
-| LEDG3 | `LEDG_3` | `H1` | Programação das duas páginas concluída. |
-| LEDG4 | `LEDG_4` | `F2` | Aceso fixo após verificar os 512 bytes da flash. Pisca a 2 Hz em caso de falha no fluxo de SW1. |
+| LEDG3 | `LEDG_3` | `H1` | Imagem inteira gravada e relida com sucesso. |
+| LEDG4 | `LEDG_4` | `F2` | Aceso fixo após verificar os 25.165.824 bytes da flash. Pisca a 2 Hz em caso de falha no fluxo de SW1. |
 | LEDG5 | `LEDG_5` | `E1` | JEDEC confirmado no fluxo de SW2. |
 | LEDG6 | `LEDG_6` | `C1` | Os 512 bytes da flash estão na RAM. |
 | LEDG7 | `LEDG_7` | `C2` | Aceso fixo após criar e reler `IMAGE.BIN`. Pisca a 2 Hz em caso de falha no fluxo de SW2. |
@@ -80,14 +80,14 @@ Cada chave gera um pedido na transição de `0` para `1`. Para repetir, volte a 
 ## Como operar
 
 1. Com a FPGA configurada, acione **SW0** e retorne a chave a `0`. **LEDG0** aceso confirma que a imagem foi carregada. Se a busca confirmar a ausência de `IMAGE.BIN`, o LED fica apagado e SW2 é liberada.
-2. Para **cartão → flash**, com **LEDG0** aceso acione **SW1**. Essa operação **apaga toda a flash externa** antes de programar as duas páginas. Aguarde **LEDG4** fixo. Para uma conferência independente, compare o arquivo com a leitura dos endereços `0x00000000` a `0x000001FF` em um programador externo.
+2. Para **cartão → flash**, não é preciso acionar SW0. Copie `binario\flashG1uImg.bin` para a **raiz** do cartão FAT16 ou FAT32 com o nome original e acione **SW1**, que reinicializa o cartão. Aguarde **LEDG4** fixo. A cópia inclui todos os bytes do arquivo, inclusive o cabeçalho, nos endereços `0x00000000–0x017FFFFF`. Os 8 MiB em `0x01800000–0x01FFFFFF` são preservados.
 3. Para **flash → cartão**, use um cartão gravável sem `IMAGE.BIN`. Após a busca por **SW0**, acione **SW2**. Durante a busca, pedidos são descartados. **LEDG5** indica que SW2 foi aceita e o JEDEC foi confirmado. Aguarde **LEDG7** fixo antes de retirar o cartão. LEDG0 também acende após a releitura do novo arquivo.
 
 ## Gravação permanente na DE0
 
-A DE0 carrega a configuração da Cyclone III da memória EPCS4 toda vez que liga. Essa memória guarda o projeto da FPGA. A flash SPI externa no J4 guarda os dados copiados do `IMAGE.BIN`. A opção JTAG com `.sof` é útil para testes temporários. [Manual da DE0, seção 4.1](https://www.terasic.com.cn/attachment/archive/386/DE0_User_manual_v1.3.pdf)
+A DE0 carrega a configuração da Cyclone III da memória EPCS4 toda vez que liga. Essa memória guarda o projeto da FPGA. A flash SPI externa no J4 guarda os dados copiados pelo SW1. A opção JTAG com `.sof` é útil para testes temporários. [Manual da DE0, seção 4.1](https://www.terasic.com.cn/attachment/archive/386/DE0_User_manual_v1.3.pdf)
 
-O `.pof` disponível em `output_files/` é de 22/11/2026. Para instalar a versão atual na EPCS4, gere um novo `.pof` a partir do `.sof` atualizado.
+Os arquivos `.pof` disponíveis em `output_files/` antecedem a compilação das 23h46 de 29/11/2026. Para instalar a versão atual na EPCS4, gere um novo `.pof` a partir do `.sof` da compilação correspondente.
 
 ### Gerar o arquivo de configuração
 
@@ -114,26 +114,25 @@ Para atualizar o projeto, recompile, gere um novo `.pof` a partir do `.sof` atua
 
 Para cada setor lógico, o leitor envia `CMD17`, espera o token `0xFE`, entrega os 512 bytes com seus índices e compara o CRC-16 recebido com o calculado. Ele usa o número de setor diretamente em cartões com endereçamento por bloco e multiplica por 512 nos cartões com endereçamento por byte. [Leitor SPI do cartão](sd_reader.v)
 
-`sd_image_loader.v` lê o setor de boot e, quando aplicável, a primeira partição MBR dos tipos `04`, `06`, `0E`, `0B` ou `0C`. Localiza a raiz pelas estruturas do volume, percorre o diretório fixo no FAT16 ou a cadeia de clusters da raiz no FAT32 e usa o cluster inicial do arquivo para ler um único setor de dados. Os bytes entram em uma RAM de 512 × 8 bits. A saída síncrona da RAM alimenta a gravação nos dois sentidos. [Carregador FAT e RAM](sd_image_loader.v)
+`sd_image_loader.v` lê o setor de boot e, quando aplicável, a primeira partição MBR dos tipos `04`, `06`, `0E`, `0B` ou `0C`. Localiza a raiz pelas estruturas do volume, percorre o diretório fixo no FAT16 ou a cadeia de clusters da raiz no FAT32 e obtém o cluster inicial do arquivo. SW0 lê um setor de dados de `IMAGE.BIN`. SW1 percorre a cadeia de `flashG1uImg.bin`. Os bytes entram em uma RAM de 512 × 8 bits. A saída síncrona da RAM alimenta a gravação nos dois sentidos. [Carregador FAT e RAM](sd_image_loader.v)
 
 ### RAM para flash
 
-`SPI.v` usa modo 0 e envia o bit mais significativo primeiro. O clock é de 1 MHz com entrada de 50 MHz. O módulo espera 10 ms antes de **cada** transação e mantém `CS` baixo do primeiro ao último bit do comando, incluindo o endereço e os dados de uma página.
+SW1 confere a entrada VFAT de `flashG1uImg.bin` na raiz, o tamanho exato de 25.165.824 bytes, a cadeia de clusters até o marcador de fim e a leitura dos 49.152 setores. Só depois dessa validação o controlador acessa a flash. Após o apagamento, o carregador percorre a cadeia novamente e entrega um setor de cada vez à mesma RAM de 512 bytes.
 
 | Etapa | Comandos e condição |
 |---|---|
-| Identificação | `9F` seguido dos clocks para receber os 24 bits do JEDEC. Os fluxos de SW1 e SW2 avançam quando recebem `EF4019`. |
-| Apagamento | `06` habilita escrita, `05` confirma `WEL=1` com `BUSY=0` e `C7` apaga o chip inteiro. As consultas `05` devem observar `BUSY=1` e, em seguida, `BUSY=0` com `WEL=0`. |
-| Modo de endereçamento | `B7` seleciona endereços de quatro bytes. `15` lê o registrador de status 3 e confirma o bit `ADS` antes de prosseguir. A flash permanece no modo de quatro bytes ao fim. |
-| Programação de cada página | `06`, consulta `05` para confirmar `WEL=1` e `BUSY=0`, e `02` seguido de endereço de 32 bits e 256 bytes. A primeira página começa em `0x00000000` e a segunda em `0x00000100`. |
-| Consulta após a página | `05` até `BUSY=0` e `WEL=0`. O controlador encerra com falha se a página continuar ocupada após 100 consultas, cerca de 1 s. |
-| Verificação | `03` com endereços de 32 bits em `0x00000000` e `0x00000100`. Compara os bytes e o CRC-16/XMODEM com a imagem na RAM. Uma divergência dispara mais uma tentativa desde o apagamento. |
+| Identificação | `9F` confirma `EF4019`. |
+| Endereçamento | `05` confirma `BUSY=0`, `B7` seleciona quatro bytes de endereço e `15` confirma o bit `ADS`. A flash permanece nesse modo ao fim. |
+| Apagamento | `06` habilita escrita, `05` confirma `WEL=1` e `BUSY=0`, e `D8` apaga um bloco de 64 KiB. O controlador acompanha `BUSY` e `WEL` até o fim de cada um dos 384 blocos. Cada apagamento exige que `BUSY` tenha sido observado antes de voltar a zero. |
+| Gravação | Para cada setor, `06`, `05` e `02` programam duas páginas de 256 bytes. Consultas `05` com limite de tempo acompanham cada operação. |
+| Verificação | `03` relê as duas páginas e compara todos os bytes com o setor na RAM antes de carregar o próximo. Erro de leitura, escrita ou comparação encerra a cópia e faz LEDG4 piscar. |
 
-A RAM é endereçada antes do próximo bit do SPI para manter a transferência contínua. O comando de página, os quatro bytes de endereço e os 256 bytes de dados ocupam 2.088 pulsos de clock por página. A consulta de status acompanha o término das operações. [Controlador da flash](flash_controller.v) · [Mestre SPI da flash](SPI.v) · [Datasheet Winbond](https://media.digikey.com/pdf/Data%20Sheets/Winbond%20PDFs/W25Q256FV_Rev_F.pdf)
+A RAM é endereçada antes do próximo bit SPI. Cada quadro de dados ocupa 2.088 pulsos de clock SPI a 1 MHz. [Controlador da flash](flash_controller.v) · [Mestre SPI](SPI.v) · [Datasheet Winbond](https://media.digikey.com/pdf/Data%20Sheets/Winbond%20PDFs/W25Q256FV_Rev_F.pdf)
 
 ### Flash para cartão
 
-SW2 lê as duas primeiras páginas com `03`. O carregador busca novamente na raiz antes de criar o arquivo. Com um cluster livre e uma entrada disponível, grava os dados, atualiza a FAT e publica a entrada de diretório por último. Em FAT32 com espelhamento desativado, atualiza a FAT ativa. Em FAT32 com FSInfo válido, invalida as dicas de espaço livre para que sejam recalculadas.
+SW2 confirma o JEDEC, verifica o estado da flash e entra no modo de quatro bytes de endereço. Em seguida, lê as duas primeiras páginas com `03`. O carregador busca novamente na raiz antes de criar o arquivo. Com um cluster livre e uma entrada disponível, grava os dados, atualiza a FAT e publica a entrada de diretório por último. Em FAT32 com espelhamento desativado, atualiza a FAT ativa. Em FAT32 com FSInfo válido, invalida as dicas de espaço livre para que sejam recalculadas.
 
 Cada gravação usa `CMD24` com CRC-16 e `CMD13` para conferir o status. Antes de acender LEDG7, o FPGA busca `IMAGE.BIN` novamente e compara os 512 bytes relidos. Uma interrupção entre as escritas de metadados pode exigir reparo do volume. O conteúdo exportado são os 512 bytes brutos, inclusive `FF` se a região da flash estiver apagada. [Leitor SPI do cartão](sd_reader.v) · [Carregador FAT e RAM](sd_image_loader.v)
 
@@ -145,15 +144,15 @@ Abra [Memory_copy.qpf](Memory_copy.qpf) no Quartus II 13.1 e selecione **Process
 & 'C:\altera\13.1\quartus\bin64\quartus_sh.exe' --flow compile Memory_copy
 ```
 
-O módulo de topo é `top`. A compilação no Quartus II 13.1 gerou o `.sof` com 0 erros e 23 avisos. O projeto usa 36% dos elementos lógicos e 6% da memória. A restrição de 50 MHz está no RTL, e o TimeQuest reportou margens internas mínimas de 5,575 ns para setup e 0,122 ns para hold. A temporização externa permanece pendente. [Relatório do fluxo](output_files/Memory_copy.flow.rpt) · [Fitter](output_files/Memory_copy.fit.summary) · [TimeQuest](output_files/Memory_copy.sta.summary)
+O módulo de topo é `top`. A compilação registrada em 29/11/2026 no Quartus II 13.1 gerou o `.sof` com 0 erros e 23 avisos. O projeto usa 41% dos elementos lógicos e 6% da memória. A restrição de 50 MHz está no RTL, e o TimeQuest reportou margens internas mínimas de 5,249 ns para setup e 0,151 ns para hold. A temporização externa permanece pendente. [Relatório do fluxo](output_files/Memory_copy.flow.rpt) · [Fitter](output_files/Memory_copy.fit.summary) · [TimeQuest](output_files/Memory_copy.sta.summary)
 
 | Testbench | O que verifica |
 |---|---|
-| [top_tb.v](top_tb.v) | Chaves e LEDs, comandos da flash nos dois fluxos, erros de status, duas páginas, releitura, repetição após divergência e proteção de escrita do cartão. |
+| [top_tb.v](top_tb.v) | Chaves e LEDs, 384 blocos apagados, endereços SPI em torno de 16 MiB e no fim da imagem, erros de status, bytes divergentes e backup. |
 | [sd_reader_tb.v](sd_reader_tb.v) | Inicialização SD, endereçamento por byte e por bloco, leitura e escrita de setor, CRC e erros de gravação. |
-| [sd_image_loader_tb.v](sd_image_loader_tb.v) | Busca e criação de arquivo em FAT16 e FAT32, atualização de metadados, releitura e falhas de leitura e gravação. |
+| [sd_image_loader_tb.v](sd_image_loader_tb.v) | FAT16 e FAT32, nome longo, tamanho, cadeia fragmentada, pré-validação e erros no SD, além da busca e gravação de `IMAGE.BIN`. |
 
-Para rodar as variantes com Icarus Verilog e `vvp` no PowerShell, execute na raiz.
+Em 30/11/2026, as 52 variantes abaixo passaram com Icarus Verilog. Para reproduzir a simulação com `iverilog` e `vvp`, execute o script no PowerShell a partir da raiz do projeto.
 
 ```powershell
 function Test-Rtl {
@@ -169,8 +168,7 @@ $topSources = 'SPI.v','flash_controller.v','sd_reader.v','sd_image_loader.v','sd
 foreach ($byte in -1,0,255,256,511) {
     Test-Rtl -Top top_tb -Options "-Ptop_tb.CORRUPT_BYTE=$byte" -Sources $topSources
 }
-Test-Rtl -Top top_tb -Options '-Ptop_tb.CORRUPT_BYTE=511','-Ptop_tb.RETRY_RECOVERS=1' -Sources $topSources
-foreach ($fault in 1..7) {
+foreach ($fault in 1..8) {
     Test-Rtl -Top top_tb -Options "-Ptop_tb.PROGRAM_FAULT=$fault" -Sources $topSources
 }
 foreach ($backup in 1..4) {
@@ -180,6 +178,9 @@ foreach ($ccs in 0,1) {
     Test-Rtl -Top sd_reader_tb -Options "-Psd_reader_tb.BLOCK_ADDRESSING=$ccs" -Sources sd_reader.v,sd_reader_tb.v
 }
 foreach ($fat in 0,1) {
+    foreach ($copy in 1..8) {
+        Test-Rtl -Top sd_image_loader_tb -Options "-Psd_image_loader_tb.FAT32=$fat","-Psd_image_loader_tb.COPY_TEST=$copy" -Sources sd_image_loader.v,sd_image_loader_tb.v
+    }
     foreach ($failed in 0,1) {
         Test-Rtl -Top sd_image_loader_tb -Options "-Psd_image_loader_tb.FAT32=$fat","-Psd_image_loader_tb.IMAGE_READ_ERROR=$failed" -Sources sd_image_loader.v,sd_image_loader_tb.v
     }
@@ -202,7 +203,7 @@ Na tentativa de 29/11/2026, o Programmer leu o ID JTAG `0x020F20DD` e relatou `C
 
 ### SignalTap II
 
-O [`stp2.stp`](stp2.stp) já monitora `CS`, `CLK`, `MOSI` e `MISO` da flash. O gatilho salvo é a borda de descida de `CS`. Depois que o Programmer chegar a 100%, arme a captura e acione SW1 ou SW2 conforme o estado do cartão. As 4.096 amostras a 50 MHz cobrem cerca de 82 µs. Como o controlador SPI espera 10 ms antes de cada transação, essa janela mostra apenas um comando e não cobre uma página inteira.
+O [`stp2.stp`](stp2.stp) já monitora `CS`, `CLK`, `MOSI` e `MISO` da flash. A captura também inclui `SW0` e um nó interno de `LEDG_4`. O gatilho salvo é a borda de descida de `CS`. Depois que o Programmer chegar a 100%, arme a captura e acione SW1 ou SW2 conforme o estado do cartão. As 4.096 amostras a 50 MHz cobrem cerca de 82 µs. Essa janela cobre comandos curtos, mas uma página inteira ocupa cerca de 2,1 ms a 1 MHz.
 
 Para observar o cartão durante SW0 ou SW2, adicione `SD_DAT3` (`CS`), `SD_CLK`, `SD_CMD` (MOSI) e `SD_DAT0` (MISO). Ao alterar as sondas, salve o `.stp`, recompile e carregue o `.sof` correspondente.
 
@@ -211,7 +212,7 @@ Para observar o cartão durante SW0 ou SW2, adicione `SD_DAT3` (`CS`), `SD_CLK`,
 | Sintoma | O que conferir |
 |---|---|
 | LEDG0 pisca após SW0 | Confira o nome, o tamanho, o formato do volume e o encaixe. No SignalTap, observe `sd_ready`, `sd_read_start`, `sd_sector`, `sd_done` e `sd_error`. |
-| LEDG4 pisca após SW1 | Confira em que estágio a sequência parou pelos LEDs 1 a 3. No SPI, verifique `EF 40 19` em resposta a `9F`, `BUSY` e `WEL` em `05`, `ADS` em `15`, os quadros `02` e a releitura `03`. |
+| LEDG4 pisca após SW1 | Se LEDG1 ficou apagado, confira o arquivo na raiz, o tamanho, a leitura do cartão e a resposta `EF4019` ao comando `9F`. Se LEDG1 acendeu, confira `ADS` em `15`, `BUSY` e `WEL` em `05`, o apagamento `D8`, a gravação `02` e a releitura `03`. |
 | SW2 parece ignorada | Aguarde o fim da busca de SW0. O SignalTap pode mostrar `image_missing` para confirmar que o volume está pronto e sem `IMAGE.BIN`. Acione SW2 novamente com uma transição de `0` para `1`. |
 | LEDG7 pisca após SW2 | Confira a trava do SD, a disponibilidade de espaço e os LEDs 5 e 6 para localizar a etapa. Se ambos acenderam, observe `sd_write_start`, `sd_done` e `sd_error`. |
 
@@ -220,20 +221,21 @@ Para observar o cartão durante SW0 ou SW2, adicione `SD_DAT3` (`CS`), `SD_CLK`,
 1. **Validar a bancada e os sinais.** Conferir os dois fluxos com a flash e o cartão reais. Validar a interface de 3,3 V em `MISO`, `SD_DAT0` e `SD_WP_N`.
 2. **Fechar a temporização externa.** Restringir os tempos de I/O conforme a placa, a flash e o cartão.
 3. **Diagnosticar falhas no próprio FPGA.** Distinguir as causas de erro e recuperar após operação parcial ou falha do cartão.
-4. **Definir o formato e o destino do firmware final.** A versão atual copia um setor fixo para o início da flash e apaga o chip todo. Para arquivos maiores, implementar leitura de vários setores e de cadeias FAT do arquivo, paginação, proteção de faixa e confirmação de integridade da imagem. Se outro equipamento acessar a flash depois da cópia, definir o modo de endereçamento esperado por ele e a política de restauração.
-5. **Ampliar a cobertura e os controles.** Simular os dois caminhos ponta a ponta no mesmo testbench e adicionar debounce nas chaves.
+4. **Validar a imagem no equipamento de destino.** Confirmar que o equipamento aceita a imagem completa, com cabeçalho a partir do endereço zero, e definir se o modo de quatro bytes deve ser restaurado ao término da operação.
+5. **Ampliar a cobertura e os controles.** Simular cada caminho com modelos do cartão e da flash conectados ao `top` e adicionar debounce nas chaves.
 
 ## Arquivos do projeto
 
 | Arquivo ou pasta | Papel |
 |---|---|
 | `Memory_copy.qpf`, `Memory_copy.qsf` | Revisão, dispositivo, módulo de topo, fontes e pinos. |
-| `top.v`, `flash_controller.v`, `SPI.v` | Integração, fluxo de operações e transporte SPI da flash. |
+| `top.v`, `sd_flash_workflow.v`, `led_blink.v` | Integração, controle das chaves, sequência das operações e pisca dos LEDs de erro. |
+| `flash_controller.v`, `SPI.v` | Comandos de identificação, gravação e leitura da flash e transporte SPI. |
 | `sd_reader.v`, `sd_image_loader.v`, `IMAGE.BIN` | Leitura e escrita de setores, gerenciador FAT e imagem binária de teste. |
-| `botao_led.v`, `led_blik.v` | Experimentos fora da hierarquia ativa. O primeiro liga SW0 ao LEDG0 e o segundo pisca LEDG0 a 2 Hz com duty cycle de 50%. |
+| `binario/flashG1uImg.bin` | Imagem de 24 MiB para o fluxo de SW1. |
 | `*_tb.v`, `run_jedec.do`, `modelsim.ini` | Testbenches RTL, script e configuração do simulador. |
-| `output_files/` | Relatórios, pinagem, configuração JTAG `.cdf` e programação `.sof`. O CDF atual tem um caminho absoluto para o checkout local. |
+| `output_files/` | Relatórios, pinagem, configuração JTAG `.cdf` e programação `.sof` e `.pof`. O CDF atual tem um caminho absoluto para o checkout local. |
 | `db/`, `incremental_db/`, `simulation/modelsim/`, `jedec_sim_work/` | Artefatos gerados pelo Quartus e pelo simulador. |
-| `docs/DE0_Release.pdf` | Referência de hardware disponível no projeto. |
+| `docs/`, `debug/` | Referência de hardware, diagramas RTL, imagens do projeto e capturas de depuração. |
 | `AGENTS.md`, `JEDEC_README.md` | Orientações de manutenção e referência para este guia. |
 | `Memory_copy.qws`, `Memory_copy_description.txt`, `transcript`, `*.bak` | Estado local do Quartus, arquivo de descrição, log do simulador e cópias de backup. |

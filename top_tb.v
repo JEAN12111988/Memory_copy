@@ -1,7 +1,7 @@
 `timescale 1ns/1ps
 module top_tb;
     parameter integer CORRUPT_BYTE = -1;
-    parameter integer RETRY_RECOVERS = 0;
+
     parameter integer PROGRAM_FAULT = 0;
     parameter integer BACKUP_TEST = 0;
     localparam integer BLINK_HALF_CYCLES = 16;
@@ -15,7 +15,7 @@ module top_tb;
     reg [7:0] flash_data [0:511];
     reg [2087:0] frame;
     integer flash_read_addr = -1;
-    integer read_byte, expected_edges, edges, index, poll, attempt;
+    integer read_byte, expected_edges, edges, index, poll;
     reg corrupt_readback = 1'b0;
 
     top #(.BLINK_HALF_CYCLES(BLINK_HALF_CYCLES)) dut (
@@ -26,6 +26,8 @@ module top_tb;
     );
 
     defparam dut.u_spi.STARTUP_CYCLES = 10;
+    defparam dut.u_spi.HALF_PERIOD = 2;
+    defparam dut.u_flash_controller.POLL_CYCLES = 8;
     defparam dut.u_sd_reader.POWERUP_CYCLES = 2;
     defparam dut.u_sd_reader.INIT_HALF_PERIOD = 2;
     always #10 CLOCK_50 = ~CLOCK_50;
@@ -80,8 +82,8 @@ module top_tb;
             if (frame[2087:2048] !== {8'h02, address})
                 $fatal(1, "Wrong Page Program header");
             for (index = 0; index < 256; index = index + 1) begin
-                flash_data[address + index] = frame[2047-index*8 -: 8];
-                if (flash_data[address + index] !== pattern(address + index))
+                flash_data[address[8:0] + index] = frame[2047-index*8 -: 8];
+                if (flash_data[address[8:0] + index] !== pattern(address + index))
                     $fatal(1, "Wrong flash data at byte %0d", address + index);
             end
         end
@@ -90,7 +92,7 @@ module top_tb;
     task expect_readback;
         input [31:0] address;
         begin
-            flash_read_addr = address;
+            flash_read_addr = address[8:0];
             expected_edges = 2088;
             @(negedge CS);
             @(posedge CS);
@@ -128,8 +130,8 @@ module top_tb;
 
     task stop_test;
         begin
-            $display("PASS: flash fault=%0d corrupt byte=%0d retry=%0d backup=%0d",
-                     PROGRAM_FAULT, CORRUPT_BYTE, RETRY_RECOVERS, BACKUP_TEST);
+            $display("PASS: flash fault=%0d corrupt byte=%0d backup=%0d",
+                     PROGRAM_FAULT, CORRUPT_BYTE, BACKUP_TEST);
             $finish;
         end
     endtask
@@ -142,78 +144,101 @@ module top_tb;
         end
     endtask
 
-    task run_program;
+    task program_sector;
+        input [31:0] address;
         begin
-            // Substitui somente a leitura do SD para isolar o barramento da flash.
-            force dut.u_sd_image_loader.image_ok = 1'b1;
+            expect_transfer(8, 32'h06, 24'd0);
+            expect_transfer(16, 32'h0500, PROGRAM_FAULT == 2 ? 24'd0 : 24'd2);
+            if (PROGRAM_FAULT == 2)
+                expect_program_error;
+            expect_page(address);
+            if (PROGRAM_FAULT == 3) begin
+                for (poll = 0; poll < 11; poll = poll + 1)
+                    expect_transfer(16, 32'h0500, 24'd3);
+                expect_program_error;
+            end
+            expect_transfer(16, 32'h0500, PROGRAM_FAULT == 4 ? 24'd2 : 24'd0);
+            if (PROGRAM_FAULT == 4)
+                expect_program_error;
+            expect_transfer(8, 32'h06, 24'd0);
+            expect_transfer(16, 32'h0500, 24'd2);
+            expect_page(address + 32'd256);
+            expect_transfer(16, 32'h0500, 24'd0);
+            if (leds[4:3] !== 2'b00)
+                $fatal(1, "Premature success before verification");
+            expect_readback(address);
+            if (CORRUPT_BYTE >= 0 && CORRUPT_BYTE < 256)
+                expect_program_error;
+            expect_readback(address + 32'd256);
+            if (CORRUPT_BYTE >= 256)
+                expect_program_error;
+        end
+    endtask
+
+    task run_program;
+        integer block;
+        begin
+            switches = 3'b010;
+            wait (dut.copy_start);
+            force dut.loader_busy = 1'b1;
+            force dut.loader_failed = 1'b0;
+            force dut.sector_ready = 1'b0;
+            expect_idle_bus;
             for (index = 0; index < 512; index = index + 1)
                 dut.u_sd_image_loader.image_ram[index] = pattern(index[8:0]);
-            switches = 3'b100;
-            expect_idle_bus;
-            switches = 3'b000;
-            repeat (5) @(negedge CLOCK_50);
-
-            switches = 3'b010;
+            force dut.copy_valid = 1'b1;
+            @(negedge CLOCK_50);
+            force dut.copy_valid = 1'b0;
             expect_transfer(32, 32'h9F000000, PROGRAM_FAULT == 5 ? 24'hFFFFFF : 24'hEF4019);
             if (PROGRAM_FAULT == 5)
                 expect_program_error;
-            if (leds !== 8'h03)
-                $fatal(1, "Wrong LED state after JEDEC");
-            for (attempt = 0; attempt < (CORRUPT_BYTE < 0 ? 1 : 2); attempt = attempt + 1) begin
-                if (leds[4:2] !== 3'b000)
-                    $fatal(1, "Progress was not cleared before erase");
+            expect_transfer(16, 32'h0500, 24'd0);
+            expect_transfer(8, 32'hB7, 24'd0);
+            expect_transfer(16, 32'h1500, PROGRAM_FAULT == 1 ? 24'd0 : 24'd1);
+            if (PROGRAM_FAULT == 1)
+                expect_program_error;
+            for (block = 0; block < 384; block = block + 1) begin
                 expect_transfer(8, 32'h06, 24'd0);
                 expect_transfer(16, 32'h0500, PROGRAM_FAULT == 6 ? 24'd0 : 24'd2);
                 if (PROGRAM_FAULT == 6)
                     expect_program_error;
-                expect_transfer(8, 32'hC7, 24'd0);
+                expect_transfer(40, 32'd0, 24'd0);
+                if (frame[39:0] !== {8'hD8, (block * 32'd65536)})
+                    $fatal(1, "Wrong erase range at block %0d", block);
                 if (PROGRAM_FAULT == 7) begin
                     expect_transfer(16, 32'h0500, 24'd0);
                     expect_program_error;
                 end
                 expect_transfer(16, 32'h0500, 24'd3);
                 if (leds[2])
-                    $fatal(1, "Erase indicated complete while flash was busy");
+                    $fatal(1, "Erase success while flash is busy");
                 expect_transfer(16, 32'h0500, 24'd0);
-                if (leds !== 8'h07)
-                    $fatal(1, "Wrong LED state after erase");
-                expect_transfer(8, 32'hB7, 24'd0);
-                expect_transfer(16, 32'h1500, PROGRAM_FAULT == 1 ? 24'd0 : 24'd1);
-                if (PROGRAM_FAULT == 1)
-                    expect_program_error;
-                expect_transfer(8, 32'h06, 24'd0);
-                expect_transfer(16, 32'h0500, PROGRAM_FAULT == 2 ? 24'd0 : 24'd2);
-                if (PROGRAM_FAULT == 2)
-                    expect_program_error;
-                expect_page(32'h00000000);
-                if (PROGRAM_FAULT == 3) begin
-                    for (poll = 0; poll < 100; poll = poll + 1)
-                        expect_transfer(16, 32'h0500, 24'd3);
-                    expect_program_error;
-                end
-                if (PROGRAM_FAULT == 4) begin
-                    expect_transfer(16, 32'h0500, 24'd2);
-                    expect_program_error;
-                end
-                expect_transfer(16, 32'h0500, 24'd3);
-                expect_transfer(16, 32'h0500, 24'd0);
-                expect_transfer(8, 32'h06, 24'd0);
-                expect_transfer(16, 32'h0500, 24'd2);
-                expect_page(32'h00000100);
-                expect_transfer(16, 32'h0500, 24'd0);
-                if (leds !== 8'h0F)
-                    $fatal(1, "Wrong LED state before verification");
-                corrupt_readback = CORRUPT_BYTE >= 0 && (attempt == 0 || !RETRY_RECOVERS);
-                expect_readback(32'h00000000);
-                expect_readback(32'h00000100);
-                repeat (5) @(negedge CLOCK_50);
             end
-            if (corrupt_readback)
+            if (!leds[2])
+                $fatal(1, "Erase completion missing");
+            if (PROGRAM_FAULT == 8) begin
+                force dut.loader_failed = 1'b1;
                 expect_program_error;
+            end
+
+            // Exercise the real SPI frames and natural increment across 16 MiB.
+            // Skip intervening sectors to keep runtime small.
+            dut.u_flash_controller.address = 32'h00FFFE00;
+            corrupt_readback = CORRUPT_BYTE >= 0;
+            force dut.sector_ready = 1'b1;
+            program_sector(32'h00FFFE00);
+            program_sector(32'h01000000);
+            force dut.sector_ready = 1'b0;
+            wait (dut.sector_next);
+            @(negedge CLOCK_50);
+            dut.u_flash_controller.address = 32'h017FFE00;
+            force dut.sector_ready = 1'b1;
+            program_sector(32'h017FFE00);
+            repeat (5) @(negedge CLOCK_50);
             repeat (4 * BLINK_HALF_CYCLES) begin
                 @(negedge CLOCK_50);
-                if (leds !== 8'h1F)
-                    $fatal(1, "LEDG_4 did not remain on after verification");
+                if (leds !== 8'h1E)
+                    $fatal(1, "Successful verification did not light LEDG_3 and LEDG_4");
             end
             expect_idle_bus;
         end
@@ -222,9 +247,6 @@ module top_tb;
     task run_backup;
         begin
             force dut.u_sd_image_loader.image_missing = 1'b1;
-            switches = 3'b010;
-            expect_idle_bus;
-            switches = 3'b000;
             write_protect_n = BACKUP_TEST != 3;
             repeat (5) @(negedge CLOCK_50);
             for (index = 0; index < 512; index = index + 1)
@@ -277,6 +299,10 @@ module top_tb;
     initial begin
         repeat (140) @(negedge CLOCK_50);
         switches = 3'b010;
+        wait (dut.copy_start);
+        wait (dut.loader_busy);
+        wait (!dut.loader_busy);
+        check_blink(4);
         expect_idle_bus;
         switches = 3'b000;
         repeat (5) @(negedge CLOCK_50);

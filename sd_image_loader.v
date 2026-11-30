@@ -1,8 +1,16 @@
-module sd_image_loader (
+module sd_image_loader #(
+    parameter [31:0] IMAGE_BYTES = 32'h01800000
+)(
     input  wire clock,
     input  wire reset,
     input  wire scan_start,
     input  wire save_start,
+    input  wire copy_start,
+    input  wire flash_erased,
+    input  wire flash_failed,
+    input  wire sector_next,
+    output reg  copy_valid,
+    output wire sector_ready,
     input  wire sd_ready,
     input  wire sd_busy,
     input  wire [7:0] sd_data,
@@ -26,20 +34,62 @@ module sd_image_loader (
     output reg  failed,
     output wire busy
 );
-    // Analisa a raiz FAT16/FAT32 e carrega ou cria um IMAGE.BIN de um setor.
+    // Procura arquivos na raiz FAT16/FAT32 e compartilha a RAM entre os fluxos.
     localparam [3:0] BOOT = 4'd0, VOLUME = 4'd1, DIRECTORY = 4'd2,
                      FILE_DATA = 4'd3, FAT_LINK = 4'd4, FIND_FREE = 4'd5,
                      FAT_CHECK = 4'd6, SAVE_DATA = 4'd7, FAT_EDIT = 4'd8,
-                     DIR_EDIT = 4'd9, END_MARKER = 4'd10, FSINFO = 4'd11;
+                     DIR_EDIT = 4'd9, END_MARKER = 4'd10, FSINFO = 4'd11,
+                     COPY_DATA = 4'd12, COPY_LINK = 4'd13;
     localparam [3:0] FINISHED = 4'd0, REQUEST = 4'd1, RECEIVE = 4'd2,
                      WRITE_REQUEST = 4'd3, WRITE_WAIT = 4'd4,
                      BPB_PRODUCTS = 4'd5, BPB_ROOT = 4'd6, BPB_DATA = 4'd7,
-                     BPB_CLUSTERS = 4'd8, BPB_VALIDATE = 4'd9;
+                     BPB_CLUSTERS = 4'd8, BPB_VALIDATE = 4'd9,
+                     COPY_ERASE_WAIT = 4'd10, COPY_HOLD = 4'd11;
     localparam [87:0] IMAGE_NAME = "IMAGE   BIN";
 
     reg [3:0] state;
     reg [3:0] source;
-    reg creating, confirming;
+    reg creating, confirming, copying, validating;
+    reg [31:0] copy_cluster, sectors_remaining;
+    reg [6:0] cluster_sector;
+    reg [1:0] lfn_stage;
+    reg lfn_last, lfn_match;
+    reg [7:0] lfn_checksum, fragment_checksum, short_checksum;
+
+    // FAT stores the final LFN fragment first, followed by fragment 1
+    // and the short entry. Match UTF-16 ASCII characters case-insensitively.
+    function [7:0] lfn_byte;
+        input [4:0] offset;
+        input last_fragment;
+        begin
+            case (offset)
+                5'd1: lfn_byte = last_fragment ? "I" : "F";
+                5'd3: lfn_byte = last_fragment ? "N" : "L";
+                5'd5: lfn_byte = last_fragment ? 8'd0 : "A";
+                5'd2, 5'd4, 5'd6, 5'd12, 5'd26, 5'd27: lfn_byte = 8'd0;
+                5'd11: lfn_byte = 8'h0F;
+                default: if (last_fragment)
+                    lfn_byte = 8'hFF;
+                else case (offset)
+                    5'd7: lfn_byte = "S";
+                    5'd9: lfn_byte = "H";
+                    5'd14, 5'd24: lfn_byte = "G";
+                    5'd16: lfn_byte = "1";
+                    5'd18: lfn_byte = "U";
+                    5'd20: lfn_byte = "I";
+                    5'd22: lfn_byte = "M";
+                    5'd28: lfn_byte = ".";
+                    5'd30: lfn_byte = "B";
+                    default: lfn_byte = 8'd0;
+                endcase
+            endcase
+        end
+    endfunction
+
+    wire [7:0] upper_data = sd_data >= "a" && sd_data <= "z"
+        ? sd_data - 8'd32 : sd_data;
+    wire [7:0] lfn_expected = lfn_byte(sd_index[4:0], lfn_last);
+    wire lfn_byte_ok = upper_data == lfn_expected;
     reg [31:0] volume_start, partition_start, partition_size;
     reg [7:0] partition_type, sectors_per_cluster, fat_count, fat_flags;
     reg [15:0] signature, bytes_per_sector, reserved_sectors, root_entries, fat_size16;
@@ -74,6 +124,11 @@ module sd_image_loader (
                                       : {16'd0, file_cluster[15:0]};
     wire [8:0] fat_offset = {directory_cluster[6:0], 2'b00};
     wire [31:0] linked_cluster = next_cluster & 32'h0FFFFFFF;
+    wire [31:0] copy_link = fat32 ? linked_cluster : {16'd0, next_cluster[15:0]};
+    wire [8:0] copy_offset = fat32 ? {copy_cluster[6:0], 2'b00}
+                                    : {copy_cluster[7:0], 1'b0};
+    wire copy_eoc = copy_link >= (fat32 ? 32'h0FFFFFF8 : 32'h0000FFF8);
+    assign sector_ready = state == COPY_HOLD;
     wire mirror_fats = !fat32 || !fat_flags[7];
     wire [7:0] last_fat_copy = mirror_fats ? fat_count - 8'd1 : 8'd0;
     wire [31:0] allocation_fat_sector = lookup_fat + (fat32 ? allocation >> 7 : allocation >> 8);
@@ -118,6 +173,8 @@ module sd_image_loader (
         if (backup_valid)
             image_ram[image_addr] <= backup_data;
         else if (state == RECEIVE && source == FILE_DATA && sd_valid && !confirming)
+            image_ram[sd_index] <= sd_data;
+        else if (state == RECEIVE && source == COPY_DATA && sd_valid && !validating)
             image_ram[sd_index] <= sd_data;
         image_data <= image_ram[ram_read_addr];
 
@@ -183,9 +240,32 @@ module sd_image_loader (
         end
     endtask
 
+    task begin_copy_pass;
+        begin
+            sectors_remaining <= IMAGE_BYTES >> 9;
+            copy_cluster <= image_cluster;
+            cluster_sector <= 7'd0;
+            read_sector(COPY_DATA, data_start + ((image_cluster - 32'd2) << cluster_shift));
+        end
+    endtask
+
+    task advance_copy;
+        begin
+            if (sectors_remaining == 32'd1 ||
+                {1'b0, cluster_sector} == sectors_per_cluster - 8'd1)
+                read_sector(COPY_LINK, lookup_fat + (fat32 ? copy_cluster >> 7 : copy_cluster >> 8));
+            else begin
+                sectors_remaining <= sectors_remaining - 32'd1;
+                cluster_sector <= cluster_sector + 7'd1;
+                read_sector(COPY_DATA, sector + 32'd1);
+            end
+        end
+    endtask
+
     task start_search;
         begin
             volume_start <= 32'd0;
+            lfn_stage <= 2'd0;
             clusters_left <= 13'd4096;
             slot_found <= 1'b0;
             find_successor <= 1'b0;
@@ -202,7 +282,7 @@ module sd_image_loader (
             if (creating && slot_found && sd_writable) begin
                 fat_sector_offset <= 32'd0;
                 read_sector(FIND_FREE, lookup_fat);
-            end else if (!creating && !confirming) begin
+            end else if (!creating && !confirming && !copying) begin
                 image_missing <= 1'b1;
                 failed <= 1'b0;
             end
@@ -248,12 +328,16 @@ module sd_image_loader (
             save_ok <= 1'b0;
             failed <= 1'b0;
             creating <= 1'b0;
+            copying <= 1'b0;
+            validating <= 1'b0;
+            copy_valid <= 1'b0;
             confirming <= 1'b0;
             compare_pending <= 1'b0;
             compare_mismatch <= 1'b0;
         end else begin
             read_start <= 1'b0;
             write_start <= 1'b0;
+            copy_valid <= 1'b0;
             compare_pending <= reading_confirmation && sd_valid;
             if (reading_confirmation && sd_valid)
                 compared_byte <= sd_data;
@@ -261,7 +345,9 @@ module sd_image_loader (
                 compare_mismatch <= 1'b1;
 
             case (state)
-                FINISHED: if (scan_start || save_start) begin
+                FINISHED: if (scan_start || save_start || copy_start) begin
+                    copying <= copy_start;
+                    validating <= copy_start;
                     // Rele o diretorio antes de gravar, inclusive apos uma troca de cartao.
                     creating <= save_start;
                     confirming <= 1'b0;
@@ -322,38 +408,76 @@ module sd_image_loader (
                                 default: begin end
                             endcase
 
-                            DIRECTORY: case (sd_index[4:0])
-                                5'd0: begin
-                                    entry_name <= {80'd0, sd_data};
-                                    if (!end_of_directory && !slot_found &&
-                                        (sd_data == 8'hE5 || sd_data == 8'd0)) begin
-                                        slot_found <= 1'b1;
-                                        slot_was_end <= sd_data == 8'd0;
-                                        slot_sector <= sector;
-                                        slot_offset <= entry_offset;
+                            DIRECTORY: begin
+                                if (copying) begin
+                                    case (sd_index[4:0])
+                                        5'd0: begin
+                                            short_checksum <= sd_data;
+                                            lfn_last <= sd_data == 8'h42;
+                                            lfn_match <= sd_data == 8'h42 ||
+                                                (sd_data == 8'h01 && lfn_stage == 2'd1);
+                                        end
+                                        5'd1, 5'd2, 5'd3, 5'd4, 5'd5, 5'd6, 5'd7, 5'd8, 5'd9, 5'd10: begin
+                                            short_checksum <= {short_checksum[0], short_checksum[7:1]} + sd_data;
+                                            lfn_match <= lfn_match && lfn_byte_ok;
+                                        end
+                                        5'd13: begin
+                                            if (lfn_last)
+                                                fragment_checksum <= sd_data;
+                                            else
+                                                lfn_match <= lfn_match && sd_data == lfn_checksum;
+                                        end
+                                        5'd31: begin
+                                            lfn_stage <= lfn_match && lfn_byte_ok
+                                                ? (lfn_last ? 2'd1 : 2'd2) : 2'd0;
+                                            if (lfn_last && lfn_match && lfn_byte_ok)
+                                                lfn_checksum <= fragment_checksum;
+                                        end
+                                        default: lfn_match <= lfn_match && lfn_byte_ok;
+                                    endcase
+                                end
+                                case (sd_index[4:0])
+                                    5'd0: begin
+                                        entry_name <= {80'd0, sd_data};
+                                        if (!end_of_directory && !slot_found &&
+                                            (sd_data == 8'hE5 || sd_data == 8'd0)) begin
+                                            slot_found <= 1'b1;
+                                            slot_was_end <= sd_data == 8'd0;
+                                            slot_sector <= sector;
+                                            slot_offset <= entry_offset;
+                                        end
+                                        if (sd_data == 8'd0)
+                                            end_of_directory <= 1'b1;
                                     end
-                                    if (sd_data == 8'd0)
-                                        end_of_directory <= 1'b1;
-                                end
-                                5'd1, 5'd2, 5'd3, 5'd4, 5'd5, 5'd6, 5'd7, 5'd8, 5'd9, 5'd10:
-                                    entry_name <= {entry_name[79:0], sd_data};
-                                5'd11: attributes <= sd_data;
-                                5'd20: file_cluster[23:16] <= sd_data;
-                                5'd21: file_cluster[31:24] <= sd_data;
-                                5'd26: file_cluster[7:0] <= sd_data;
-                                5'd27: file_cluster[15:8] <= sd_data;
-                                5'd28, 5'd29, 5'd30: file_size <= {sd_data, file_size[31:8]};
-                                5'd31: if (!end_of_directory && entry_name == IMAGE_NAME) begin
-                                    if (!found_file && (attributes & 8'h18) == 0 &&
-                                        {sd_data, file_size[31:8]} == 32'd512 &&
-                                        entry_cluster >= 32'd2 && entry_cluster <= last_cluster) begin
-                                        found_file <= 1'b1;
-                                        image_cluster <= entry_cluster;
-                                    end else
-                                        invalid_file <= 1'b1;
-                                end
-                                default: begin end
-                            endcase
+                                    5'd1, 5'd2, 5'd3, 5'd4, 5'd5, 5'd6, 5'd7, 5'd8, 5'd9, 5'd10:
+                                        entry_name <= {entry_name[79:0], sd_data};
+                                    5'd11: attributes <= sd_data;
+                                    5'd20: file_cluster[23:16] <= sd_data;
+                                    5'd21: file_cluster[31:24] <= sd_data;
+                                    5'd26: file_cluster[7:0] <= sd_data;
+                                    5'd27: file_cluster[15:8] <= sd_data;
+                                    5'd28, 5'd29, 5'd30: file_size <= {sd_data, file_size[31:8]};
+                                    5'd31: if (!end_of_directory &&
+                                        (copying ? (lfn_stage == 2'd2 && lfn_checksum == short_checksum &&
+                                                    entry_name[87:80] != 8'hE5) : entry_name == IMAGE_NAME)) begin
+                                        if (!found_file && (attributes & 8'h18) == 0 &&
+                                            {sd_data, file_size[31:8]} == (copying ? IMAGE_BYTES : 32'd512) &&
+                                            entry_cluster >= 32'd2 && entry_cluster <= last_cluster) begin
+                                            found_file <= 1'b1;
+                                            image_cluster <= entry_cluster;
+                                        end else
+                                            invalid_file <= 1'b1;
+                                    end
+                                    default: begin end
+                                endcase
+                            end
+
+                            COPY_LINK: begin
+                                if (fat32 && sd_index[8:2] == copy_offset[8:2])
+                                    next_cluster <= {sd_data, next_cluster[31:8]};
+                                if (!fat32 && sd_index[8:1] == copy_offset[8:1])
+                                    next_cluster[15:0] <= {sd_data, next_cluster[15:8]};
+                            end
 
                             FAT_LINK: if (sd_index[8:2] == fat_offset[8:2])
                                 next_cluster <= {sd_data, next_cluster[31:8]};
@@ -406,7 +530,9 @@ module sd_image_loader (
                             end
 
                             DIRECTORY: begin
-                                if (found_file && !invalid_file && !creating)
+                                if (found_file && !invalid_file && copying)
+                                    begin_copy_pass;
+                                else if (found_file && !invalid_file && !creating)
                                     read_sector(FILE_DATA, data_start + ((image_cluster - 32'd2) << cluster_shift));
                                 else if (!found_file && !invalid_file) begin
                                     if (end_of_directory) begin
@@ -448,6 +574,27 @@ module sd_image_loader (
                                         read_sector(DIRECTORY, data_start + ((linked_cluster - 32'd2) << cluster_shift));
                                     end
                                 end
+                            end
+
+                            COPY_DATA: if (validating)
+                                advance_copy;
+                            else begin
+                                state <= COPY_HOLD;
+                                failed <= 1'b0;
+                            end
+
+                            COPY_LINK: if (sectors_remaining == 32'd1) begin
+                                if (copy_eoc) begin
+                                    failed <= 1'b0;
+                                    copy_valid <= 1'b1;
+                                    state <= COPY_ERASE_WAIT;
+                                end
+                            end else if (copy_link >= 32'd2 && copy_link <= last_cluster &&
+                                         copy_link != copy_cluster) begin
+                                sectors_remaining <= sectors_remaining - 32'd1;
+                                copy_cluster <= copy_link;
+                                cluster_sector <= 7'd0;
+                                read_sector(COPY_DATA, data_start + ((copy_link - 32'd2) << cluster_shift));
                             end
 
                             FILE_DATA: if (!confirming || (!compare_mismatch &&
@@ -495,6 +642,24 @@ module sd_image_loader (
                             default: begin end
                         endcase
                     end
+                end
+
+                COPY_ERASE_WAIT: if (flash_failed && !copy_valid) begin
+                    failed <= 1'b1;
+                    state <= FINISHED;
+                end else if (flash_erased && !copy_valid) begin
+                    validating <= 1'b0;
+                    begin_copy_pass;
+                end
+
+                COPY_HOLD: if (flash_failed) begin
+                    failed <= 1'b1;
+                    state <= FINISHED;
+                end else if (sector_next) begin
+                    if (sectors_remaining == 32'd1)
+                        state <= FINISHED;
+                    else
+                        advance_copy;
                 end
 
                 // Calcula a geometria em etapas entre transacoes SPI.
