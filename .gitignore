@@ -1,0 +1,23 @@
+# Quartus II: bancos de dados e saídas regeneráveis
+/db/
+/incremental_db/
+/output_files/
+/.qsys_edit/
+/Memory_copy_nativelink_simulation.rpt
+*.qws
+*.qdf
+*.bak
+
+# ModelSim e Icarus Verilog: bibliotecas, netlists e resultados
+/simulation/modelsim/
+/jedec_sim_work/
+/work/
+/modelsim.ini
+/transcript
+*.wlf
+*.vvp
+*.vcd
+
+# Arquivos locais do Windows
+Thumbs.db
+Desktop.ini
